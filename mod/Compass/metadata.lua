@@ -6,15 +6,15 @@ return PlaceObj('ModDef', {
 	'id', "Compass",
 	'author', "VenomsLust",
 	'version_minor', 2,
-	'version', 3,
+	'version', 5,
 	'lua_revision', 233360,
 	'saved_with_revision', 373414,
 	'code', {
 		"Code/Compass.lua",
 	},
 	'has_data', true,
-	'saved', 1798133760,
-	'code_hash', 6998392505300924826,
+	'saved', 1798133915,
+	'code_hash', -3635338160469158910,
 	'steam_id', "3862425396",
 	'TagInterface', true,
 })
