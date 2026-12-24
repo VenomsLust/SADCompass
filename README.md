@@ -21,6 +21,9 @@ in-game Mod Manager:
 Copy-Item -Recurse -Force "mod\Compass" "$env:APPDATA\Stranded - Alien Dawn\Mods\Compass"
 ```
 
+The Workshop preview is `mod/Compass/Images/Preview.jpg` (1024×1024, under Steam's
+1 MB limit). Its full-size source is `art/preview-source.png`, which is not shipped.
+
 ## How it works
 
 `Code/Compass.lua` listens for `InGameInterfaceCreated` and adds stock
