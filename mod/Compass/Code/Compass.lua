@@ -17,11 +17,23 @@
 -- The mod sandbox has no math library and errors on undefined globals, so
 -- engine globals are read with rawget and arithmetic stays in integers
 -- (MulDivRound).
+--
+-- Cost (CommonLua/X/XWindow.lua):
+--   * Idle: one camera.GetYaw() call per tick (an int, no allocation). The
+--     heading is only recomputed when the yaw changes.
+--   * Turning: the marks are Dock = "ignore" children placed with SetBox, which
+--     only invalidates drawing. (SetMargins would invalidate layout, re-laying
+--     out every ancestor up to the desktop each frame.) A mark is only touched
+--     when its pixel position or visibility changes.
+--   * Drawing: the compass is an XDrawCache, so while it doesn't change its
+--     draw commands are replayed rather than rebuilt.
+--   * GetCamera() is avoided: in the RTS camera it also builds a properties
+--     table on every call.
 
 local Compass = rawget(_G, "Compass")
 if not Compass then Compass = {}; rawset(_G, "Compass", Compass) end
 
-Compass.Version = "0.1.0"
+Compass.Version = "0.2.0"
 
 Compass.Config = Compass.Config or {
 	width = 276,          -- strip width (UI units): the base of the time panel
@@ -29,7 +41,7 @@ Compass.Config = Compass.Config or {
 	edge_inset = 10,      -- +-90 deg lands this far inside the edges, so facing
 	                      -- North, W and E are just visible
 	tick_step = 15,       -- degrees between minor ticks
-	tick_ms = 33,         -- real-time update period
+	tick_ms = 33,         -- real-time poll period (only GetYaw when idle)
 }
 
 local function global(name)
@@ -54,17 +66,20 @@ end
 local FULL = 360 * MIN_PER_DEG
 local HALF = 180 * MIN_PER_DEG  -- integers only: "/" would give a float
 
+-- Engine functions, looked up once.
+local camera = global("camera")
+local cam_yaw = camera and camera.GetYaw
+local cam_dir = camera and camera.GetDirection
+local calc_orientation = global("CalcOrientation")
+local point30 = global("point30") or point(0, 0, 0)
+
 -- Camera bearing in arc-minutes: 0 = North, 90*60 = East. nil if unknown
--- (no camera, or looking straight down so the eye and look-at share X and Y).
+-- (no camera, or looking straight down).
 function Compass.heading()
-	local get_camera, calc = global("GetCamera"), global("CalcOrientation")
-	if type(get_camera) ~= "function" or type(calc) ~= "function" then return end
-	local ok, pos, lookat = pcall(get_camera)
-	if not ok or not pos or not lookat then return end
-	if pos:x() == lookat:x() and pos:y() == lookat:y() then return end
-	local ok2, orient = pcall(calc, pos, lookat)
-	if not ok2 or type(orient) ~= "number" then return end
-	return (orient + 90 * MIN_PER_DEG) % FULL
+	if not cam_dir or not calc_orientation then return end
+	local dir = cam_dir()
+	if not dir or (dir:x() == 0 and dir:y() == 0) then return end
+	return (calc_orientation(point30, dir) + 90 * MIN_PER_DEG) % FULL
 end
 
 -- Signed difference b - h in arc-minutes, in [-180, 180) degrees.
@@ -89,7 +104,7 @@ end
 function Compass.build(parent)
 	local cfg = Compass.Config
 	local W, H = cfg.width, cfg.height
-	local root = new("XWindow", {
+	local root = new("XDrawCache", {
 		Id = "idCompass",
 		HAlign = "left",
 		VAlign = "top",
@@ -116,17 +131,13 @@ function Compass.build(parent)
 		local cardinal = b % 90 == 0
 		local tick_h = label and 6 or 4
 		local tick = new("XWindow", {
-			HAlign = "left", VAlign = "bottom",
-			MinWidth = 2, MaxWidth = 2,
-			MinHeight = tick_h, MaxHeight = tick_h,
+			Dock = "ignore",
 			Background = RGBA(255, 255, 255, label and 220 or 120),
 			HandleMouse = false,
 		}, strip)
 		local text = label and new("XText", {
-			HAlign = "left", VAlign = "top",
-			Margins = box(0, 0, 0, 0),
+			Dock = "ignore",
 			Padding = box(0, 0, 0, 0),
-			MinWidth = 40, MaxWidth = 40,
 			TextHAlign = "center",
 			TextStyle = style(cardinal and "CompassCardinal" or "CompassMinor"),
 			Translate = false,
@@ -136,7 +147,7 @@ function Compass.build(parent)
 			text:SetText(label)
 			if b == 0 then pcall(text.SetTextColor, text, RGB(235, 90, 70)) end
 		end
-		marks[#marks + 1] = { bearing = b * MIN_PER_DEG, tick = tick, text = text }
+		marks[#marks + 1] = { bearing = b * MIN_PER_DEG, tick = tick, tick_h = tick_h, text = text }
 	end
 
 	-- Fixed centre pointer (the direction the camera faces), drawn last so it
@@ -149,35 +160,72 @@ function Compass.build(parent)
 		HandleMouse = false,
 	}, strip)
 
-	Compass.ui = { root = root, strip = strip, marks = marks, heading = false }
-	Compass.update(true)
+	Compass.ui = { root = root, strip = strip, marks = marks, heading = false, yaw = false }
+	-- The strip's layout (open, UI scale or resolution change) moves or resizes
+	-- it: place the marks again then.
+	strip.OnLayoutComplete = function(self)
+		pcall(Compass.place, true)
+	end
 	return root
 end
 
-function Compass.update(force)
+-- Put the marks where heading h puts them. Ignored-dock children are not laid
+-- out by the strip, so this sets their boxes (screen pixels) directly.
+function Compass.place(force)
 	local ui = Compass.ui
 	if not ui or not is_open(ui.root) then return end
-	local h = Compass.heading()
-	if not h or (h == ui.heading and not force) then return end
-	ui.heading = h
-
-	local cfg = Compass.Config
-	local half_w = MulDivRound(cfg.width, 1, 2)
-	local reach = half_w - cfg.edge_inset   -- px from the centre to +-90 deg
-	local half_view = MulDivRound(half_w, 90 * MIN_PER_DEG, reach) -- arc-minutes
+	local h = ui.heading
+	if not h then
+		h = Compass.heading()
+		if not h then return end
+		ui.heading = h
+	end
+	local strip = ui.strip
+	local cb = strip.content_box
+	local left, top, right, bottom = cb:minx(), cb:miny(), cb:maxx(), cb:maxy()
+	local w = right - left
+	if w <= 0 then return end
+	local scale = strip.scale
+	local half_w = MulDivRound(w, 1, 2)
+	local inset = ScaleXY(scale, Compass.Config.edge_inset, 0)
+	local reach = half_w - inset                  -- px from the centre to +-90 deg
+	local half_view = MulDivRound(half_w, 90 * MIN_PER_DEG, reach) + 20 * MIN_PER_DEG
+	local tick_w = ScaleXY(scale, 2, 0)
+	local text_w = ScaleXY(scale, 40, 0)
+	local cx = left + half_w
 	for _, m in ipairs(ui.marks) do
 		local d = delta(m.bearing, h)
-		local visible = d >= -half_view - 20 * MIN_PER_DEG and d <= half_view + 20 * MIN_PER_DEG
-		local x = half_w + MulDivRound(d, reach, 90 * MIN_PER_DEG)
-		if m.tick then
-			m.tick:SetVisible(visible)
-			if visible then m.tick:SetMargins(box(x - 1, 0, 0, 0)) end
-		end
-		if m.text then
-			m.text:SetVisible(visible)
-			if visible then m.text:SetMargins(box(x - 20, 0, 0, 0)) end
+		local visible = d >= -half_view and d <= half_view
+		local x = cx + MulDivRound(d, reach, 90 * MIN_PER_DEG)
+		if force or visible ~= m.visible or (visible and x ~= m.x) then
+			m.visible, m.x = visible, x
+			if m.tick then
+				m.tick:SetVisible(visible)
+				if visible then
+					local _, th = ScaleXY(scale, 0, m.tick_h)
+					m.tick:SetBox(x - MulDivRound(tick_w, 1, 2), bottom - th, tick_w, th)
+				end
+			end
+			if m.text then
+				m.text:SetVisible(visible)
+				if visible then m.text:SetBox(x - MulDivRound(text_w, 1, 2), top, text_w, bottom - top) end
+			end
 		end
 	end
+end
+
+-- Poll: cheap when the camera hasn't turned.
+function Compass.update()
+	local ui = Compass.ui
+	if not ui or not cam_yaw then return end
+	local yaw = cam_yaw()
+	if yaw == ui.yaw then return end
+	ui.yaw = yaw
+	if not is_open(ui.root) then return end
+	local h = Compass.heading()
+	if not h or h == ui.heading then return end
+	ui.heading = h
+	Compass.place()
 end
 
 -- Add the strip to the HUD (once per InGameInterface).
